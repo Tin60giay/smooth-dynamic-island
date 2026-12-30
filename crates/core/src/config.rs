@@ -884,6 +884,10 @@ impl Status {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PillCfg {
+    /// Centre the pill at the top, separate from a bottom bar.
+    pub top: bool,
+    /// When to tuck the top pill against the screen edge.
+    pub hide: Hide,
     pub at_rest: AtRest,
     /// For `AtRest::Words`. Empty: the greeting.
     pub words: String,
@@ -1216,7 +1220,20 @@ impl Default for Status {
 }
 impl Default for PillCfg {
     fn default() -> Self {
-        Self { at_rest: AtRest::Greeting, words: String::new(), brightness: true, changes: false, music: true, quiet: vec![], keys: true, progress: false, player: false, lyrics: false }
+        Self {
+            top: true,
+            hide: Hide::Never,
+            at_rest: AtRest::Greeting,
+            words: String::new(),
+            brightness: true,
+            changes: false,
+            music: true,
+            quiet: vec![],
+            keys: true,
+            progress: false,
+            player: false,
+            lyrics: false,
+        }
     }
 }
 impl Default for Home {

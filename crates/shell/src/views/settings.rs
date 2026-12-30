@@ -401,6 +401,8 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "status.devices",
             "status.keyboard",
             "status.keyboard_pill",
+            "pill.top",
+            "pill.hide",
             "pill.at_rest",
             "pill.brightness",
             "pill.changes",
@@ -741,18 +743,30 @@ fn islands(l: &mut List) {
         false => [tr("Left"), tr("Right")],
     };
     for i in Island::ALL.iter().copied() {
+        if st.preview_top && crate::layout::detached(st, i) {
+            let _ = l.row(island_name(i), tr("Top"), 0.0);
+            continue;
+        }
         let now = cfg.bar.zone(i);
         let places = [(tr("Off"), None), (ends[0], Some(Zone::Left)), (tr("Middle"), Some(Zone::Middle)), (ends[1], Some(Zone::Right))];
         // The tray is there as soon as something is pinned to it.
         let places = places.iter().filter(|p| p.1.is_some() || !i.fixed() && i != Island::Tray);
-        let places: Vec<_> = places
+        let mut places: Vec<_> = places
             .map(|(name, z)| {
-                (*name, now == *z, {
+                (*name, now == *z && !crate::layout::detached(st, i), {
                     let z = *z;
-                    Rc::new(move |c: &mut Config| c.bar.put(i, z)) as Change
+                    Rc::new(move |c: &mut Config| {
+                        if i == Island::Pill {
+                            c.pill.top = false;
+                        }
+                        c.bar.put(i, z);
+                    }) as Change
                 })
             })
             .collect();
+        if i == Island::Pill && cfg.bar.edge == Edge::Bottom {
+            places.push((tr("Top"), cfg.pill.top, Rc::new(|c| c.pill.top = true)));
+        }
         match i {
             Island::Tray if !cfg.bar.has_tray() => {}
             _ => {
@@ -878,6 +892,9 @@ fn pill(l: &mut List) {
     let st = l.ui.st;
     let cfg = &st.cfg;
     l.section(tr("Pill"));
+    if crate::layout::detached(st, Island::Pill) {
+        hiding(l, cfg.pill.hide, |h| Rc::new(move |c: &mut Config| c.pill.hide = h));
+    }
     let rests = at_rest();
     let widest = rests.iter().map(|r| l.ui.p.measure(r.1, 13.0, 600)).fold(0.0, f32::max);
     let label = rests.iter().find(|r| r.0 == cfg.pill.at_rest).map_or("", |r| r.1);

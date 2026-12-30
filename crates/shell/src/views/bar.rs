@@ -19,6 +19,8 @@ use smooth_platform::tray::Pace;
 
 pub const H: f32 = 40.0;
 pub const PILL_H: f32 = 46.0;
+/// Room at the end of a detached pill for the fold button.
+const FOLD_W: f32 = 30.0;
 pub const SLOT: f32 = 42.0;
 /// The sprite of the mark, among those of the apps, and the picture for it among the chosen ones.
 pub const START: &str = "start:";
@@ -126,12 +128,19 @@ pub fn pill_width(st: &State, sh: &Shared, ctx: Ctx) -> f32 {
 }
 pub fn pill_height(st: &State, monitor: isize) -> f32 {
     match st.pill(monitor) {
+        Pill::Idle if crate::layout::detached(st, Island::Pill) => 32.0,
         Pill::Toast => 62.0,
         _ => PILL_H,
     }
 }
 pub fn draw(ui: &mut Ui, i: Island) {
     let (st, ctx) = (ui.st, ui.ctx);
+    if i == Island::Pill && crate::layout::folded(st, ctx.monitor) {
+        let a = ui.p.area();
+        ui.p.fill(a.center(50.0, 3.0), 1.5, ui.c.accent);
+        ui.spot(a, tr("Show again"), a.h / 2.0, Act::FoldPill(false)).alt = Act::Open(What::Menu(Menu::Bar));
+        return;
+    }
     let (sh, upright) = (ui.p.shared(), st.cfg.bar.edge.upright());
     if let Some(whole) = whole(st, i, ctx.monitor) {
         let a = ui.p.area();
@@ -1225,6 +1234,15 @@ fn pill(f: &mut Flow, st: &State, ctx: Ctx) {
         0.0
     };
     says(f, st, ctx, now, wide);
+    if crate::layout::detached(st, Island::Pill) {
+        f.add(FOLD_W, |ui, r| {
+            // Share the trailing padding with the last item.
+            let button = r.center(28.0, 28.0).offset(-6.0, 0.0);
+            ui.p.fill(button.center(22.0, 22.0), 11.0, ui.c.track);
+            ui.p.icon(g::UP, button, 11.0, ui.c.text);
+            ui.spot(button, tr("Compact"), 14.0, Act::FoldPill(true));
+        });
+    }
 }
 /// What comes up only for a moment stays as `wide` as what was there, as far as it can, so that the neighbours keep their places.
 fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
@@ -1232,7 +1250,7 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
     match what {
         Pill::Idle => match (st.cfg.pill.at_rest, &st.weather) {
             // As round as it gets.
-            (AtRest::Dot, _) => f.add(PILL_H, |ui, r| ui.p.circle(r.cx(), r.cy(), 3.5, c.accent)),
+            (AtRest::Dot, _) => f.add(f.h, |ui, r| ui.p.circle(r.cx(), r.cy(), 3.5, c.accent)),
             (AtRest::Weather, Some(w)) => {
                 f.gap(16.0);
                 f.text(sky_glyph(w.sky, w.day), 16.0, 400, c.text);
@@ -1313,7 +1331,9 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
                 return;
             };
             // The keys take the place of the wave, and what else they need from the title. If too little is left of that, all of it.
-            let room = keys.width - COVER;
+            // The measured width includes the fold button, which pill() adds after these controls.
+            let width = keys.width - if crate::layout::detached(st, Island::Pill) { FOLD_W } else { 0.0 };
+            let room = width - COVER;
             let left = room - 3.0 * KEY - 14.0;
             let step = if left >= 84.0 {
                 f.add(left, |ui, r| song(ui, st, t, r));
@@ -1342,7 +1362,7 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
                     }
                 });
             }
-            f.x = keys.width;
+            f.x = width;
         }
         Pill::Timer => {
             let Some(t) = &st.timer else { return };
@@ -1706,6 +1726,36 @@ mod tests {
         assert!(matches!(whole(&st, Island::ShowDesktop, 0), Some((_, Act::ShowDesktop))));
     }
 
+    #[test]
+    fn top_pill_has_a_separate_fold_button_and_a_clickable_handle() {
+        use super::*;
+        use crate::ui::tests::{screen, Easel};
+        let easel = Easel::new();
+        let sh = smooth_compose::Gfx::fonts().unwrap();
+        let ctx = screen(864.0);
+        let mut st = State::new(Default::default(), plain());
+        st.preview_top = true;
+        st.top_covered.insert(ctx.monitor);
+        st.track = Some(crate::state::tests::track("player", true));
+        let size = |st: &State| size(st, &sh, ctx, Island::Pill);
+        let normal = size(&st);
+        st.keys = Some(Keys { monitor: ctx.monitor, width: normal.0, hold: false });
+        assert_eq!(size(&st), normal);
+        let paint = |ui: &mut Ui| draw(ui, Island::Pill);
+        let out = easel.draw(&st, ctx, normal, paint);
+        let button = out.spots.iter().find(|s| matches!(s.act, Act::FoldPill(true))).unwrap();
+        assert!(button.r.right() <= normal.0);
+        assert!(out.spots.iter().filter(|s| matches!(s.act, Act::Media(_))).all(|s| s.r.right() <= button.r.x));
+        st.top_hidden.insert(ctx.monitor);
+        st.top_peek = Some(ctx.monitor);
+        st.volume_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        assert!(crate::layout::folded(&st, ctx.monitor));
+        let line = crate::layout::handle(ctx);
+        let out = easel.draw(&st, ctx, (line.w, line.h), paint);
+        assert!(matches!(out.spots.as_slice(), [Spot { act: Act::FoldPill(false), .. }]));
+        st.top_hidden.clear();
+        assert!(!crate::layout::folded(&st, ctx.monitor));
+    }
     #[test]
     fn the_pill_keeps_its_width_while_the_volume_is_turned() {
         use super::*;

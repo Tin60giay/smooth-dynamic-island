@@ -78,8 +78,8 @@ pub fn letters(st: &State) -> Vec<(char, f32)> {
         }
     }
 }
-fn searching(st: &State) -> bool {
-    !st.draft(Field::Search).trim().is_empty()
+pub fn searching(st: &State) -> bool {
+    !st.search_query().trim().is_empty()
 }
 
 /// Of the pins with their heading, up to that many rows of them.
@@ -438,7 +438,7 @@ fn results(ui: &mut Ui, mut a: Rect) {
     let mut side = a.cut_right(a.w * 0.4);
     a.cut_right(14.0);
     if st.results.is_empty() {
-        ui.empty(a, g::SEARCH, tr("Nothing found"), st.draft(Field::Search));
+        ui.empty(a, g::SEARCH, tr("Nothing found"), &st.search_query());
         return;
     }
     for (i, h) in st.results.iter().take(ROWS).enumerate() {

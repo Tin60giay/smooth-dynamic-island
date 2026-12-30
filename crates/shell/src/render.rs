@@ -876,10 +876,15 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], open: Option<&What>, screen: 
     let (w, h) = match list.first() {
         None => {
             let panel = open.map(|w| Panel { what: w.clone(), monitor: ctx.monitor, from: source(st, sh, ctx, w) });
-            all = overlay::arrange(st, sh, &mut ctx, panel.as_ref(), None);
-            beside = panel.map(|p| (overlay::place_of(st, sh, ctx, &p, None), p.what));
+            let grown = open.and_then(|w| overlay::grows_from(st, w).filter(|i| layout::detached(st, *i)).map(|i| (i, views::size(st, sh, ctx, w))));
+            all = overlay::arrange(st, sh, &mut ctx, panel.as_ref(), grown);
+            beside = panel.map(|p| {
+                let index = grown.and_then(|(owner, _)| all.iter().position(|(i, _)| *i == owner));
+                let r = index.map_or_else(|| overlay::place_of(st, sh, ctx, &p, None), |k| all.remove(k).1);
+                (r, p.what)
+            });
             let far = all.iter().map(|a| a.1).chain(beside.iter().map(|b| b.0)).map(|r| edge.seat(screen, r).far()).fold(90.0, f32::max);
-            edge.turn((edge.turn(screen).0, far + 40.0))
+            edge.turn((edge.turn(screen).0, (far + 40.0).min(edge.turn(screen).1)))
         }
         Some(x) => {
             let s = views::size(st, sh, ctx, x);
@@ -908,8 +913,10 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], open: Option<&What>, screen: 
                 };
                 let sunk = edge.inward(if whole { -layout::sink(st) } else { 0.0 });
                 for (i, r) in &all {
+                    let sunk = if layout::detached(st, *i) { (0.0, 0.0) } else { sunk };
                     let (r, what) = (r.offset(cut.0 + sunk.0, cut.1 + sunk.1), What::Island(*i));
-                    if !whole || edge.turn((r.w, r.h)).1 > views::bar::PILL_H {
+                    let handle = *i == Island::Pill && layout::folded(st, ctx.monitor);
+                    if !handle && (!whole || layout::detached(st, *i) || edge.turn((r.w, r.h)).1 > views::bar::PILL_H) {
                         glass(p, st, r, views::radius(st, &what, (r.w, r.h)));
                     }
                     view(p, st, ctx, &what, r, 0.0);

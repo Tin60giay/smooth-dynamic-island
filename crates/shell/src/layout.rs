@@ -3,7 +3,7 @@ use crate::state::{Pill, State, What};
 use crate::ui::Ctx;
 use crate::views::bar;
 use smooth_compose::painter::Shared;
-use smooth_core::config::{AtRest, Bar, Corner, Edge, Island, Zone};
+use smooth_core::config::{AtRest, Bar, Corner, Edge, Hide, Island, Zone};
 use smooth_core::layout::{fit_apps, grow, make_room, rows, Item, Placed, Seat};
 use smooth_core::{rect, Rect};
 use std::cmp::Ordering;
@@ -32,6 +32,44 @@ pub fn mirrored(st: &State) -> bool {
     st.rtl && !st.cfg.bar.edge.upright()
 }
 
+pub fn detached(st: &State, i: Island) -> bool {
+    i == Island::Pill && (st.cfg.pill.top || st.preview_top) && st.cfg.bar.edge == Edge::Bottom
+}
+
+pub fn island_edge(st: &State, i: Island) -> Edge {
+    if detached(st, i) {
+        Edge::Top
+    } else {
+        st.cfg.bar.edge
+    }
+}
+
+pub fn top_pill(ctx: Ctx, (w, h): (f32, f32)) -> Rect {
+    rect(((ctx.w - w) / 2.0).round(), MARGIN, w, h)
+}
+
+/// A manual fold also hides temporary feedback. Automatic hiding still shows it.
+pub fn folded(st: &State, monitor: isize) -> bool {
+    if !detached(st, Island::Pill) {
+        return false;
+    }
+    if st.top_hidden.contains(&monitor) {
+        return true;
+    }
+    if st.top_peek == Some(monitor) {
+        return false;
+    }
+    match st.cfg.pill.hide {
+        Hide::Never => false,
+        Hide::Covered if !st.top_covered.contains(&monitor) => false,
+        _ => matches!(st.pill(monitor), Pill::Idle | Pill::Media | Pill::Timer | Pill::Next(..) | Pill::Agents),
+    }
+}
+
+pub fn handle(ctx: Ctx) -> Rect {
+    rect((ctx.w / 2.0).round() - 32.0, 0.0, 64.0, 5.0)
+}
+
 /// Places in units of the interface, on a screen of `w`×`h` such units, in the order one reads, or from top to bottom. Fills
 /// in `ctx.apps`. `grown`: an island that has turned into a panel of that size; the others make room for it. Beside an
 /// upright bar there is room enough without that.
@@ -40,13 +78,17 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     let (edge, margin) = (bar.edge, bar.distance);
     let (width, grown) = (edge.turn((ctx.w, ctx.h)).0, grown.filter(|_| !edge.upright()));
     let order: Vec<_> = st.islands_on(ctx.monitor).collect();
+    // A detached pill and its panels never consume space in the bottom row.
+    let top = detached(st, Island::Pill) && order.contains(&Island::Pill);
+    let panel = grown.filter(|(i, _)| detached(st, *i));
+    let grown = grown.filter(|(i, _)| !detached(st, *i));
     let at = |i: Island| order.iter().position(|o| *o == i).unwrap_or(0);
     let from_pill = |i: Island| at(i).abs_diff(at(Island::Pill));
     let long = |ctx: Ctx, i: Island| match i {
         Island::Pill if edge.upright() => bar::pill_slot(st, sh),
         _ => edge.turn(bar::size(st, sh, ctx, i)).0,
     };
-    let mut items: Vec<_> = order.iter().map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { long(*ctx, *i) } }).collect();
+    let mut items: Vec<_> = order.iter().filter(|i| !detached(st, **i)).map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { long(*ctx, *i) } }).collect();
     // Keep the user's position in the order even when all favourite apps are closed.
     items.retain(|i| i.kind != Island::Tray || i.w > 0.0);
     // A panel that grows out of the pill brings it back while it is open.
@@ -81,7 +123,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         let hold = match bar.zone(i) {
             Some(Zone::Left) => 0.0,
             Some(Zone::Right) => 1.0,
-            _ if bar.zone(Island::Pill) != Some(Zone::Middle) => 0.5,
+            _ if top || bar.zone(Island::Pill) != Some(Zone::Middle) => 0.5,
             _ => match at(i).cmp(&at(Island::Pill)) {
                 Ordering::Less => 1.0,
                 Ordering::Equal => 0.5,
@@ -108,6 +150,14 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         // Up to here all counts from where the bar begins, which is the right end.
         out.iter_mut().for_each(|p| p.1 = p.1.mirror(ctx.w));
     }
+    if top && (panel.is_some() || !st.pill_away(ctx.monitor)) {
+        let r = match panel {
+            Some((_, size)) => top_pill(*ctx, size),
+            None if folded(st, ctx.monitor) => handle(*ctx),
+            None => top_pill(*ctx, bar::size(st, sh, *ctx, Island::Pill)),
+        };
+        out.push((Island::Pill, r));
+    }
     out
 }
 /// Whether the pill tells something next to an upright bar that has no place for it at rest.
@@ -132,7 +182,7 @@ fn lay_pill(st: &State, sh: &Shared, ctx: Ctx, all: &mut Vec<(Island, Rect)>) {
 
 /// How far from the edge a floating panel starts. Keeps the whole row clear, even when a notification makes the pill taller.
 fn inset(st: &State, monitor: isize) -> f32 {
-    let pill = if st.cfg.bar.edge.upright() { bar::PILL_H } else { bar::pill_height(st, monitor) };
+    let pill = if st.cfg.bar.edge.upright() || detached(st, Island::Pill) { bar::PILL_H } else { bar::pill_height(st, monitor) };
     st.cfg.bar.distance + pill + if st.cfg.bar.magnify { 16.0 } else { 10.0 }
 }
 /// How tall a panel of an island can be.
@@ -140,6 +190,15 @@ pub fn room(st: &State, ctx: Ctx) -> f32 {
     // Beside an upright bar it has all of the height.
     let over_the_bar = st.cfg.bar.floating_panels && !st.cfg.bar.edge.upright();
     ctx.h - if over_the_bar { inset(st, ctx.monitor) + MARGIN } else { 24.0 }
+}
+
+/// A panel opening down from the top leaves the bottom row accessible.
+pub fn home_room(st: &State, ctx: Ctx) -> f32 {
+    if detached(st, Island::Pill) {
+        ctx.h - strip(st) - 2.0 * MARGIN
+    } else {
+        room(st, ctx)
+    }
 }
 /// The same island expands in place or anchors the floating widget.
 pub fn widget_owner(what: &What) -> Option<Island> {
@@ -190,10 +249,10 @@ pub fn hold(st: &State, ctx: Ctx, places: &mut Vec<(Island, Rect)>, i: Island, x
     // From where the row begins, and back again.
     let from = |x: f32, w: f32| if mirrored(st) { ctx.w - x - w } else { x };
     let Some(dx) = places.iter().find(|p| p.0 == i).map(|p| from(x, p.1.w) - from(p.1.x, p.1.w)).filter(|dx| *dx != 0.0) else { return };
-    let row: Vec<_> = places.iter().map(|(k, r)| Placed { kind: *k, x: from(r.x, r.w) + if zone(*k) == zone(i) { dx } else { 0.0 }, w: r.w }).collect();
+    let row: Vec<_> = places.iter().filter(|(k, _)| !detached(st, *k)).map(|(k, r)| Placed { kind: *k, x: from(r.x, r.w) + if zone(*k) == zone(i) { dx } else { 0.0 }, w: r.w }).collect();
     let Some(panel) = row.iter().find(|p| p.kind == i) else { return };
     let row = make_room(&row, *panel, ctx.w, GAP, st.cfg.bar.distance);
-    places.retain_mut(|(k, r)| row.iter().find(|p| p.kind == *k).map(|p| r.x = from(p.x, r.w)).is_some());
+    places.retain_mut(|(k, r)| detached(st, *k) || row.iter().find(|p| p.kind == *k).map(|p| r.x = from(p.x, r.w)).is_some());
 }
 
 /// As close to that place as the edges of the screen allow.
@@ -212,6 +271,9 @@ pub fn popover(st: &State, ctx: Ctx, from: Rect, size: (f32, f32)) -> Rect {
 
 /// A panel of size `s` that floats next to `from`, away from the edge.
 pub fn above(st: &State, ctx: Ctx, from: Rect, s: (f32, f32), gap: f32) -> Rect {
+    if detached(st, Island::Pill) && from.y <= MARGIN && (from.cx() - ctx.w / 2.0).abs() <= 0.5 {
+        return within(ctx, rect(from.cx() - s.0 / 2.0, from.bottom() + gap, s.0, s.1));
+    }
     let (edge, screen) = (st.cfg.bar.edge, (ctx.w, ctx.h));
     let (from, (len, deep)) = (edge.seat(screen, from), edge.turn(s));
     let off = from.far().max(st.cfg.bar.distance + bar::PILL_H - 3.0) + gap;
@@ -259,7 +321,10 @@ mod tests {
     use smooth_platform::stats::{Disk, Stats};
     fn screen(w: f32, h: f32) -> (Ctx, State) {
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
-        (Ctx { apps: 0, monitor: 0, w, h }, State::new(Default::default(), look))
+        // Tests of the original row place the pill inside it.
+        let mut st = State::new(Default::default(), look);
+        st.cfg.pill.top = false;
+        (Ctx { apps: 0, monitor: 0, w, h }, st)
     }
     fn shared() -> Shared {
         Gfx::fonts().unwrap()
@@ -270,6 +335,62 @@ mod tests {
     }
     fn apart(a: Rect, b: Rect) -> bool {
         a.x >= b.right() || b.x >= a.right() || a.y >= b.bottom() || b.y >= a.bottom()
+    }
+    #[test]
+    fn only_the_obstructed_top_pill_folds_and_hover_reveals_it() {
+        let sh = shared();
+        let (mut ctx, mut st) = screen(1536.0, 864.0);
+        st.preview_top = true;
+        let pill = |st: &State, mut ctx: Ctx, grown| islands(st, &sh, &mut ctx, grown).into_iter().find(|p| p.0 == Island::Pill).unwrap().1;
+        let rest = pill(&st, ctx, None);
+        st.top_covered.insert(ctx.monitor);
+        assert_eq!(pill(&st, ctx, None), rest);
+        st.cfg.pill.hide = Hide::Covered;
+        let line = pill(&st, ctx, None);
+        assert_eq!(line, handle(ctx));
+        assert!(line.bottom() <= 5.0 && line.y == 0.0 && line.cx() == ctx.w / 2.0);
+        assert_eq!(pill(&st, Ctx { monitor: 2, ..ctx }, None), rest);
+        assert_eq!(pill(&st, ctx, Some((Island::Pill, (456.0, 500.0)))), top_pill(ctx, (456.0, 500.0)));
+        st.top_peek = Some(ctx.monitor);
+        assert_eq!(pill(&st, ctx, None), rest);
+        st.top_peek = None;
+        st.cfg.pill.hide = Hide::Never;
+        assert_eq!(pill(&st, ctx, None), rest);
+        st.cfg.pill.hide = Hide::Always;
+        ctx.monitor = 2;
+        assert_eq!(pill(&st, ctx, None), line);
+        st.preview_top = false;
+        assert!(pill(&st, ctx, None).y > ctx.h - strip(&st));
+    }
+    #[test]
+    fn top_pill_expands_down_without_moving_the_bottom_row() {
+        let sh = shared();
+        for rtl in [false, true] {
+            let (mut ctx, mut st) = screen(1023.0, 768.0);
+            st.rtl = rtl;
+            st.cfg.pill = Default::default();
+            assert!(st.cfg.pill.top && st.cfg.pill.hide == Hide::Never);
+            st.cfg.bar.put(Island::Pill, Some(Zone::Left));
+            let pill = |row: &[(Island, Rect)]| row.iter().find(|p| p.0 == Island::Pill).map(|p| p.1);
+            let rest = islands(&st, &sh, &mut ctx, None);
+            let r = pill(&rest).unwrap();
+            assert!(r.y == MARGIN && (r.cx() - ctx.w / 2.0).abs() <= 0.5 && r.h < bar::PILL_H);
+            assert!(above(&st, ctx, r, (120.0, 30.0), 9.0).y > r.bottom());
+            let row: Vec<_> = rest.into_iter().filter(|p| p.0 != Island::Pill).collect();
+            assert!(row.iter().all(|p| p.1.y > ctx.h - strip(&st)));
+            st.cfg.pill.at_rest = AtRest::Nothing;
+            assert_eq!(islands(&st, &sh, &mut ctx, None), row);
+            let open = islands(&st, &sh, &mut ctx, Some((Island::Pill, (456.0, 620.0))));
+            assert_eq!(pill(&open), Some(rect(284.0, r.y, 456.0, 620.0)));
+            assert_eq!(open.into_iter().filter(|p| p.0 != Island::Pill).collect::<Vec<_>>(), row);
+            st.volume_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+            let mut showing = islands(&st, &sh, &mut ctx, None);
+            let status = showing.iter().find(|p| p.0 == Island::Status).unwrap().1;
+            let before = pill(&showing).unwrap();
+            assert_eq!((before.y, before.h), (r.y, bar::PILL_H));
+            hold(&st, ctx, &mut showing, Island::Status, status.x + 5.0);
+            assert_eq!(pill(&showing), Some(before));
+        }
     }
     #[test]
     fn the_pill_can_rest_in_other_ways() {

@@ -64,6 +64,8 @@ pub enum Tick {
     Stats,
     /// Something the pill shows has run out.
     Pill,
+    /// Hover long enough to unfold the top pill, or leave it to fold again.
+    TopPill,
     /// The pause was more than the gap between two songs.
     Song,
     Windows,
@@ -442,6 +444,7 @@ impl App {
         let gfx = Gfx::new()?;
         gfx.shared.set_family(&cfg.look.font);
         let mut st = State::new(cfg, look);
+        st.preview_top = std::env::var("SMOOTH_PILL_TOP").as_deref() == Ok("1");
         st.user = util::user_name();
         st.todos = store::load(&file(TODOS));
         st.own = store::load(&file(OWN));
@@ -1014,6 +1017,15 @@ impl App {
             }
             Tick::Cover => taskbar::cover_again(),
             Tick::Tip => self.show_tip(),
+            Tick::TopPill if !matches!(self.grab, crate::input::Grab::None) => self.after(Tick::TopPill, 150),
+            Tick::TopPill => {
+                let over = self.top_hover();
+                if self.st.top_peek != over {
+                    self.st.top_peek = over;
+                    self.dirty |= topic::PILL;
+                    self.media_keys();
+                }
+            }
             Tick::Peek => self.peek_now(),
             Tick::Line => self.dirty |= topic::MEDIA,
             Tick::Lyrics => self.ask_lyrics(),
@@ -1049,7 +1061,7 @@ impl App {
                 }
             }
             Tick::Files => {
-                let q = self.st.draft(Field::Search).trim().to_string();
+                let q = self.st.search_query().trim().to_string();
                 if self.st.cfg.search.files && q.chars().count() >= 2 {
                     jobs::files(&self.link, q, self.st.cfg.search.everything);
                 }
@@ -1833,7 +1845,7 @@ impl App {
                 }
             }
             Msg::Files(q, v) => {
-                if st.draft(Field::Search).trim() == q {
+                if st.search_query().trim() == q {
                     st.results.retain(|h| !matches!(h.icon, IconRef::File(_)));
                     st.results.extend(v.iter().map(crate::search::file_hit));
                     crate::search::sort(&mut st.results);
@@ -2115,6 +2127,7 @@ impl App {
         self.end_peek();
         (self.shown, self.hover, self.edge, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None, None);
         self.st.keys = None;
+        self.st.top_peek = None;
         self.grab = crate::input::Grab::None;
         self.st.pin_drag = None;
         self.st.start_folder = None;
@@ -2191,11 +2204,22 @@ impl App {
     }
     /// Can music be seen in the pill of some screen? Next to a game it can, on another one.
     fn sees_music(&self) -> bool {
-        self.visible && self.screens.iter().any(|s| s.side.shows(Island::Pill) && self.st.pill(s.m.id) == Pill::Media)
+        self.visible && self.screens.iter().any(|s| s.side.shows(Island::Pill) && !crate::layout::folded(&self.st, s.m.id) && self.st.pill(s.m.id) == Pill::Media)
     }
     /// Whether somebody can see in the pill how far the song is.
     fn progress(&self) -> bool {
         self.st.cfg.pill.progress && self.sees_music()
+    }
+    pub fn top_hover(&self) -> Option<isize> {
+        if self.st.cfg.pill.hide == Hide::Never {
+            return None;
+        }
+        let (win, slot @ Slot::Bar(Island::Pill), _) = self.hover? else { return None };
+        let s = self.screens.iter().find(|s| s.input == win)?;
+        if self.st.top_hidden.contains(&s.m.id) {
+            return None;
+        }
+        (crate::layout::detached(&self.st, Island::Pill) && s.surface(slot)?.what == What::Island(Island::Pill)).then_some(s.m.id)
     }
     /// The screen where the pointer is on music in the pill, and how wide that is. On an upright bar the pill has more to
     /// say than there is room for, whatever it is.
@@ -2203,6 +2227,9 @@ impl App {
         let (win, slot @ Slot::Bar(Island::Pill), _) = self.hover? else { return None };
         let s = self.screens.iter().find(|s| s.input == win)?;
         let f = s.surface(slot).filter(|f| f.what == What::Island(Island::Pill))?;
+        if crate::layout::folded(&self.st, s.m.id) {
+            return None;
+        }
         let what = self.st.pill(s.m.id);
         if s.edge.upright() {
             return matches!(what, Pill::Media | Pill::Timer | Pill::Next(..) | Pill::Agents).then(|| (s.m.id, bar::pill_width(&self.st, &self.gfx.shared, s.ctx)));
@@ -2293,7 +2320,8 @@ impl App {
         // Nothing else tells that a window was maximised by its button. A hidden bar at the top or the right has to know it
         // too, to leave the window in front its buttons.
         let follow = |h: Hide| h == Hide::Covered || h == Hide::Always && matches!(c.bar.edge, Edge::Top | Edge::Right);
-        wins::FOLLOW.store(c.bar.backing == Backing::Filled || self.screens.iter().any(|s| follow(self.st.hide_on(s.m.id))), Relaxed);
+        let watch_top = crate::layout::detached(&self.st, Island::Pill) && c.pill.hide == Hide::Covered;
+        wins::FOLLOW.store(watch_top || c.bar.backing == Backing::Filled || self.screens.iter().any(|s| follow(self.st.hide_on(s.m.id))), Relaxed);
         let on = c.bar.reserve_space && c.general.replace_taskbar && !self.run.trial && !self.xbox;
         for s in &mut self.screens {
             s.reserve(&self.st, on && self.st.hide_on(s.m.id) == Hide::Never);
@@ -2318,7 +2346,7 @@ impl App {
         if self.panel() != Some(&What::Start) {
             return;
         }
-        let q = self.st.draft(Field::Search).to_string();
+        let q = self.st.search_query();
         if q.trim().is_empty() {
             return;
         }
@@ -2474,7 +2502,17 @@ impl App {
         let behind = wins::behind_desktop();
         let scaled = wins::scaled();
         self.reached.clear();
+        let watch_top = crate::layout::detached(&self.st, Island::Pill) && self.st.cfg.pill.hide == Hide::Covered;
+        let mut top_covered = std::collections::HashSet::new();
         for s in &self.screens {
+            if watch_top {
+                // Always measure the unfolded pill. Testing the handle would make it flicker.
+                let r = crate::layout::top_pill(s.ctx, bar::size(&self.st, &self.gfx.shared, s.ctx, Island::Pill));
+                let (_, _, a) = s.on_desktop(r.center_point(), r);
+                if in_sight(&self.st.wins, &behind).any(|w| wins::reaches(w.hwnd, s.m.id, (a.left, a.top, a.right, a.bottom))) {
+                    top_covered.insert(s.m.id);
+                }
+            }
             let reaches = |w: &wins::Win| wins::reaches(w.hwnd, s.m.id, s.area(&self.st));
             if self.st.hide_on(s.m.id) == Hide::Covered && in_sight(&self.st.wins, &behind).any(reaches) {
                 self.reached.push(s.m.id);
@@ -2487,6 +2525,10 @@ impl App {
             {
                 covered.push(s.m.id);
             }
+        }
+        if self.st.top_covered != top_covered {
+            self.st.top_covered = top_covered;
+            self.dirty |= topic::PILL;
         }
         for s in &mut self.screens {
             // What is full screen has no bar next to it.
@@ -3497,6 +3539,11 @@ impl App {
         }
         self.unsaved.config = true;
         self.after(Tick::Save, 400);
+        if (was.bar.edge, was.pill.top, was.pill.hide) != (now.bar.edge, now.pill.top, now.pill.hide) {
+            self.st.top_hidden.clear();
+            self.st.top_peek = None;
+            self.cancel(Tick::TopPill);
+        }
         if was.look != now.look || was.general.language != now.general.language || was.bar.round_icons != now.bar.round_icons {
             if was.look.font != now.look.font {
                 self.gfx.shared.set_family(&now.look.font);
@@ -3524,8 +3571,14 @@ impl App {
         if g(&was) != g(&now) {
             self.take_over();
             self.look_around();
-        } else if was.pill.changes != now.pill.changes {
-            self.take_keys();
+        } else {
+            if (was.pill.top, was.pill.hide) != (now.pill.top, now.pill.hide) {
+                self.reserve();
+                self.look_around();
+            }
+            if was.pill.changes != now.pill.changes {
+                self.take_keys();
+            }
         }
         if !now.alerts.shots || !now.feeds.clipboard {
             self.drop_shot();

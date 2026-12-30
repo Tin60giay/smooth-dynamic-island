@@ -415,13 +415,21 @@ impl App {
             return;
         }
         let was = std::mem::replace(&mut self.hover, hit);
+        if crate::layout::detached(&self.st, Island::Pill) {
+            let over = self.top_hover();
+            if over != self.st.top_peek {
+                self.later(Tick::TopPill, if over.is_some() { 180 } else { 220 });
+            } else {
+                self.cancel(Tick::TopPill);
+            }
+        }
         self.media_keys();
         // Another surface than before: that one loses its highlight.
         if let Some((w, slot, _)) = was.filter(|w| hit.is_none_or(|h| (h.0, h.1) != (w.0, w.1))) {
             if let Some(k) = self.index(w) {
                 let _ = self.screens[k].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, None));
                 if let Slot::Bar(i) = slot {
-                    self.screens[k].lift(i, false, self.motion);
+                    self.screens[k].lift(&self.st, i, false, self.motion);
                 }
                 if slot == Slot::Bar(Island::Apps) {
                     self.screens[k].magnify(None, self.motion);
@@ -431,7 +439,7 @@ impl App {
         if let Some((_, slot, place)) = hit {
             let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, place));
             if let (Slot::Bar(i), true) = (slot, was.is_none_or(|w| (w.0, w.1) != (win, slot))) {
-                self.screens[n].lift(i, true, self.motion);
+                self.screens[n].lift(&self.st, i, true, self.motion);
             }
             if over_apps && !matches!(was, Some((w, Slot::Bar(Island::Apps), _)) if w == win) {
                 self.screens[n].magnify(at, self.motion);
@@ -1052,7 +1060,11 @@ impl App {
     }
     /// Can this island be dragged now? The settings may stay open meanwhile: they are what says that it can.
     fn can_drag(&self, n: usize, i: Island) -> bool {
-        !self.st.cfg.bar.locked && self.screens[n].side == Side::Here && self.is_island(n, Slot::Bar(i)) && (self.soft || self.panel().is_none_or(in_the_middle))
+        !self.st.cfg.bar.locked
+            && !crate::layout::detached(&self.st, i)
+            && self.screens[n].side == Side::Here
+            && self.is_island(n, Slot::Bar(i))
+            && (self.soft || self.panel().is_none_or(in_the_middle))
     }
     /// Take an island that was pressed at `px`; it stays under the pointer the way it was taken.
     fn take_island(&mut self, n: usize, i: Island, px: f32, x: f32) {
@@ -1078,7 +1090,7 @@ impl App {
         };
         let Some(held) = s.island(i).map(|r| item(i, r)) else { return };
         // What has found no room on this screen keeps its place next to the others.
-        let rows = Bar::ZONES.map(|z| s.bar.iter().filter(|b| bar.zone(b.0) == Some(z)).map(|b| item(b.0, b.1.rect)).collect::<Vec<_>>());
+        let rows = Bar::ZONES.map(|z| s.bar.iter().filter(|b| !crate::layout::detached(&self.st, b.0) && bar.zone(b.0) == Some(z)).map(|b| item(b.0, b.1.rect)).collect::<Vec<_>>());
         let Some(now) = rows.iter().enumerate().find_map(|(z, r)| Some((z, r.iter().position(|k| k.kind == i)?))) else { return };
         let others = rows.map(|r| r.into_iter().filter(|k| k.kind != i).collect::<Vec<_>>());
         let whole = s.edge.turn((s.ctx.w, s.ctx.h)).0;
@@ -1273,11 +1285,7 @@ impl App {
     }
     fn cancel_ime(&mut self) {
         if let Some(f) = self.st.field {
-            if let Some(t) = self.st.drafts.get_mut(&f) {
-                if t.preedit.take().is_some() {
-                    self.dirty |= topic::EDIT;
-                }
-            }
+            self.update_ime(f, win::Ime::End);
         }
         if let Some((n, _)) = self.front() {
             win::cancel_ime(self.screens[n].input);
@@ -1361,26 +1369,15 @@ impl App {
         }
         let Some(f) = self.st.field else { return };
         self.show_focus(None);
-        match ime {
-            win::Ime::Preedit(s, cursor) => {
-                self.st.drafts.entry(f).or_default().set_preedit(&s, cursor);
-                self.dirty |= topic::EDIT;
-            }
-            win::Ime::Commit(s) => {
-                let changed = !s.is_empty();
-                self.st.drafts.entry(f).or_default().commit_preedit(&s);
-                self.dirty |= topic::EDIT;
-                if changed {
-                    self.edited(f);
-                }
-            }
-            win::Ime::End => {
-                if let Some(t) = self.st.drafts.get_mut(&f) {
-                    if t.preedit.take().is_some() {
-                        self.dirty |= topic::EDIT;
-                    }
-                }
-            }
+        self.update_ime(f, ime);
+    }
+    fn update_ime(&mut self, f: Field, ime: win::Ime) {
+        if matches!(ime, win::Ime::End) && !self.composing() {
+            return;
+        }
+        self.dirty |= topic::EDIT;
+        if ime_edit(self.st.drafts.entry(f).or_default(), f, ime) {
+            self.edited(f);
         }
     }
     pub fn typed(&mut self, c: char) {
@@ -1411,7 +1408,7 @@ impl App {
     pub fn edited(&mut self, f: Field) {
         match f {
             Field::Search => {
-                (self.st.results, self.st.selected) = (crate::search::results(&self.st, self.st.draft(f)), 0);
+                (self.st.results, self.st.selected) = (crate::search::results(&self.st, &self.st.search_query()), 0);
                 self.later(Tick::Files, 120);
                 self.dirty |= topic::SEARCH;
             }
@@ -1444,7 +1441,7 @@ impl App {
         }
         let menu = self.shown.menu.is_some();
         let letters = self.shown.menu.as_ref().is_some_and(|m| m.what == What::Menu(Menu::Letters));
-        let searching = self.panel() == Some(&What::Start) && !self.st.draft(Field::Search).trim().is_empty();
+        let searching = self.panel() == Some(&What::Start) && crate::views::start::searching(&self.st);
         match k {
             VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN if ctrl && !menu && self.move_tile(k) => return,
             VK_ESCAPE if menu => return self.leave_menu(),
@@ -2355,6 +2352,19 @@ fn at_end(t: &TextBox) -> bool {
     t.anchor == t.caret && t.caret == t.len()
 }
 
+/// Only Start previews uncommitted input. Moving the IME caret or confirming
+/// the same preview should leave the selected result and pending file search alone.
+fn ime_edit(t: &mut TextBox, f: Field, ime: win::Ime) -> bool {
+    let before = (f == Field::Search).then(|| t.display_text());
+    let committed = matches!(&ime, win::Ime::Commit(s) if !s.is_empty());
+    match ime {
+        win::Ime::Preedit(s, cursor) => t.set_preedit(&s, cursor),
+        win::Ime::Commit(s) => t.commit_preedit(&s),
+        win::Ime::End => t.end_preedit(),
+    }
+    before.map_or(committed, |old| old != t.display_text())
+}
+
 /// The result and the button that opens it have the same action, but different roles.
 fn opens_result(act: &Act, role: Role, selected: usize) -> bool {
     role == Role::Button && matches!(act, Act::Result(i) if *i == selected)
@@ -2415,6 +2425,44 @@ fn pointer_moved(origin: &mut Option<(i32, i32)>, at: (i32, i32)) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_filters_apps_while_the_vietnamese_ime_is_composing() {
+        let look = util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "vi", accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.apps = ["Zalo", "Cốc Cốc", "Notepad"].map(|n| apps::App { id: n.into(), name: n.into(), ..Default::default() }).into();
+        let f = Field::Search;
+        let edit = |st: &mut State, event| ime_edit(st.drafts.entry(f).or_default(), f, event);
+        for (text, name) in [("za", "Zalo"), ("coc", "Cốc Cốc"), ("cốc", "Cốc Cốc")] {
+            assert!(edit(&mut st, win::Ime::Preedit(text.into(), text.chars().count())));
+            assert!(crate::views::start::searching(&st));
+            assert_eq!(st.draft(f), "");
+            assert_eq!(st.search_query(), text);
+            assert_eq!(crate::search::results(&st, &st.search_query())[0].title, name);
+        }
+        assert!(!edit(&mut st, win::Ime::Preedit("cốc".into(), 1)));
+        assert!(!edit(&mut st, win::Ime::Commit("cốc".into())));
+        assert!(!edit(&mut st, win::Ime::End));
+        assert_eq!(st.draft(f), "cốc");
+        assert_eq!(st.search_query(), "cốc");
+    }
+
+    #[test]
+    fn cancelling_ime_restores_the_previous_start_query_and_selection() {
+        let f = Field::Search;
+        for cancel in [win::Ime::End, win::Ime::Preedit(String::new(), 0), win::Ime::Commit(String::new())] {
+            let mut t = TextBox::new("Cốc");
+            t.select_all();
+            assert!(ime_edit(&mut t, f, win::Ime::Preedit("za".into(), 2)));
+            assert_eq!(t.display_text(), "za");
+            assert!(ime_edit(&mut t, f, cancel));
+            assert_eq!(t.display_text(), "Cốc");
+            assert_eq!(t.selected(), "Cốc");
+        }
+        let mut t = TextBox::default();
+        assert!(!ime_edit(&mut t, Field::Town, win::Ime::Preedit("Hà".into(), 2)));
+        assert!(ime_edit(&mut t, Field::Town, win::Ime::Commit("Hà".into())));
+    }
 
     #[test]
     fn a_whole_window_shows_after_a_rest_and_changes_at_once() {

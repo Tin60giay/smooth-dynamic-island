@@ -240,6 +240,7 @@ pub enum Act {
     None,
     Open(What),
     Toggle(What),
+    FoldPill(bool),
     Close,
     App(String),
     /// Go to that second of the song.
@@ -599,6 +600,13 @@ impl TrayDrag {
 
 pub struct State {
     pub cfg: Config,
+    /// Session-only placement for trying the top pill without editing the user's settings.
+    pub preview_top: bool,
+    /// Monitors with a window under the pill, and the one temporarily revealed by the pointer.
+    pub top_covered: HashSet<isize>,
+    pub top_peek: Option<isize>,
+    /// A deliberate fold lasts until the handle is clicked on that screen.
+    pub top_hidden: HashSet<isize>,
     pub look: os::util::SystemLook,
     /// The language is read from right to left, and so everything is laid out.
     pub rtl: bool,
@@ -844,6 +852,10 @@ impl State {
         State {
             pal: Palette::new(true, accent, cfg.look.tint),
             cfg,
+            preview_top: false,
+            top_covered: HashSet::new(),
+            top_peek: None,
+            top_hidden: HashSet::new(),
             look,
             rtl: false,
             week: 0,
@@ -1080,6 +1092,13 @@ impl State {
     }
     pub fn draft(&self, f: Field) -> &str {
         self.drafts.get(&f).map_or("", |t| t.text.as_str())
+    }
+    /// Start follows the visible text even while the input method is composing a word.
+    pub fn search_query(&self) -> std::borrow::Cow<'_, str> {
+        match self.drafts.get(&Field::Search) {
+            Some(t) if t.composing() => t.display_text().into(),
+            _ => self.draft(Field::Search).into(),
+        }
     }
     /// Which of the listed clips to begin with: the one copied last. Those kept for good stand above
     /// it. In a search the best is always the first.
@@ -1396,7 +1415,7 @@ impl State {
     }
     /// Whether the pill stays off the bar, as it has nothing to say.
     pub fn pill_away(&self, monitor: isize) -> bool {
-        self.cfg.pill.at_rest == AtRest::Nothing && self.pill(monitor) == Pill::Idle
+        self.cfg.pill.at_rest == AtRest::Nothing && self.pill(monitor) == Pill::Idle && !self.top_hidden.contains(&monitor)
     }
     /// T3 Code, if it is installed.
     pub fn t3(&self) -> Option<&os::apps::App> {

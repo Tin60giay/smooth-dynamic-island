@@ -108,6 +108,18 @@ impl App {
         let done = chosen && brings_nothing(&a);
         match a {
             Act::None | Act::Slide(_) => {}
+            Act::FoldPill(hide) => {
+                self.cancel(Tick::TopPill);
+                if hide {
+                    self.st.top_hidden.insert(at.monitor);
+                    self.st.top_peek = None;
+                } else {
+                    self.st.top_hidden.remove(&at.monitor);
+                    self.st.top_peek = self.top_hover();
+                }
+                self.media_keys();
+                self.dirty |= topic::PILL;
+            }
             Act::Open(What::Menu(m)) => {
                 let mut point = (at.x, at.y);
                 // A menu of the bar has nothing to do with the panel that is open next to it.
@@ -958,7 +970,7 @@ impl App {
     /// Remember what was picked for what was typed.
     pub fn chose(&mut self, h: &Hit) {
         if let Some(what) = crate::search::habit(h) {
-            let typed = self.st.draft(Field::Search).to_string();
+            let typed = self.st.search_query().into_owned();
             self.st.habits.learn(&typed, what, util::now());
             self.unsaved.habits = true;
             self.after(Tick::Save, 500);

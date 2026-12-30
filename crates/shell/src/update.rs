@@ -24,7 +24,7 @@ pub enum Answer {
 
 /// What is remembered between two runs.
 pub fn memory_file() -> PathBuf {
-    crate::app::file("update.json")
+    crate::app::file("update-dynamic-island.json")
 }
 fn exe() -> PathBuf {
     std::env::current_exe().unwrap_or_default()

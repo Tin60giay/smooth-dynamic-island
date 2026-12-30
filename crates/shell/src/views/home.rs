@@ -74,18 +74,19 @@ impl Parts {
 /// The field for a new event is at the very end. To keep it in reach on a low screen the day shows fewer events and the
 /// list gets shorter. What is above the calendar leaves only for the whole month, and is back when that is closed.
 fn parts(st: &State, ctx: Ctx) -> Parts {
-    let (h, room) = (&st.cfg.home, crate::layout::room(st, ctx));
+    let (h, room) = (&st.cfg.home, crate::layout::home_room(st, ctx));
     let mut p = Parts { media: h.media && st.track.is_some(), timer: h.timer, list: tab(st).map(|_| SHORT), events: 1 };
-    if h.calendar && st.month {
-        // As for the longest month, so that nothing comes and goes from one to the next.
+    let weeks = weeks(st);
+    if h.calendar && st.month || crate::layout::detached(st, smooth_core::config::Island::Pill) {
+        // Allow for the longest month, so that nothing comes and goes from one to the next.
+        let reserve = if st.month { 6 } else { weeks };
         let leaving: [fn(&mut Parts); 3] = [|p| p.list = None, |p| p.timer = false, |p| p.media = false];
         for leave in leaving {
-            if p.height(st, 6) > room {
+            if p.height(st, reserve) > room {
                 leave(&mut p);
             }
         }
     }
-    let weeks = weeks(st);
     let more = ((room - p.height(st, weeks)) / EVENT).max(0.0) as usize;
     p.events = st.agenda(st.day).len().min(EVENTS).min(1 + more).max(1);
     let most = SHORT + room - p.height(st, weeks);
@@ -831,6 +832,13 @@ mod tests {
         });
         // 1080 lines at 100, 125, 150, 175 and 200 %, and a small laptop.
         for h in [1080.0, 864.0, 768.0, 720.0, 617.0, 540.0] {
+            st.cfg.pill.top = true;
+            st.cfg.bar.edge = Edge::Bottom;
+            st.month = false;
+            let ctx = screen(h);
+            let panel = crate::layout::top_pill(ctx, size(&st, ctx));
+            assert!(panel.bottom() <= h - crate::layout::strip(&st), "{panel:?} on {h}");
+            st.cfg.pill.top = false;
             for (month, floating, edge) in [false, true].into_iter().flat_map(|m| [(m, false, Edge::Bottom), (m, true, Edge::Bottom), (m, false, Edge::Left)]) {
                 (st.month, st.cfg.bar.floating_panels, st.cfg.bar.edge) = (month, floating, edge);
                 let ctx = screen(h);
